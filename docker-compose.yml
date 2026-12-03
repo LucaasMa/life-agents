@@ -1,0 +1,13 @@
+services:
+  personal-assistant:
+    build: .
+    container_name: personal-assistant
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: America/Sao_Paulo
+      SQLITE_PATH: /app/data/personal-assistant.db
+      GOOGLE_TOKENS_PATH: /app/data/google-tokens.json
+    volumes:
+      - ./data:/app/data

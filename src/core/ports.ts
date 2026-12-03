@@ -52,19 +52,25 @@ export interface ToolResult {
   result: unknown;
 }
 
+export interface ToolStep {
+  toolCalls: ToolCall[];
+  rawModelContent?: unknown;
+  toolResults: ToolResult[];
+}
+
 export interface LlmRequest {
   systemInstruction: string;
   history: ConversationMessage[];
   userText?: string;
   audio?: AudioAttachment;
   tools: ToolDefinition[];
-  previousToolCalls?: ToolCall[];
-  toolResults?: ToolResult[];
+  toolSteps?: ToolStep[];
 }
 
 export interface LlmResponse {
   text?: string;
   toolCalls?: ToolCall[];
+  rawModelContent?: unknown;
 }
 
 export interface LlmProvider {

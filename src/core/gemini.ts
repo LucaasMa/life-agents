@@ -42,8 +42,45 @@ function toGeminiSchema(raw: Record<string, unknown>): Schema {
 export function createGeminiLlmProvider(options: {
   apiKey: string;
   model: string;
+  fallbackModels?: string[];
 }): LlmProvider {
   const ai = new GoogleGenAI({ apiKey: options.apiKey });
+  const fallbackModels = options.fallbackModels ?? [
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+  ];
+
+  async function generateWithRetry(
+    params: Parameters<typeof ai.models.generateContent>[0],
+  ) {
+    const modelsToTry = [...new Set([params.model, ...fallbackModels])];
+    const delaysMs = [800, 2000];
+    let lastError: unknown;
+
+    for (const model of modelsToTry) {
+      for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+        try {
+          return await ai.models.generateContent({ ...params, model });
+        } catch (error) {
+          lastError = error;
+          const message =
+            error instanceof Error ? error.message : String(error);
+          const isTransient =
+            /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(message);
+          if (!isTransient) {
+            throw error;
+          }
+          if (attempt < delaysMs.length) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, delaysMs[attempt]),
+            );
+          }
+        }
+      }
+    }
+
+    throw lastError;
+  }
 
   return {
     async generate(request: LlmRequest): Promise<LlmResponse> {
@@ -74,28 +111,34 @@ export function createGeminiLlmProvider(options: {
           contents.push({ role: "user", parts: userParts });
         }
 
-        if (request.previousToolCalls && request.previousToolCalls.length > 0) {
-          contents.push({
-            role: "model",
-            parts: request.previousToolCalls.map((tc) => ({
-              functionCall: {
-                name: tc.name,
-                args: tc.args,
-              },
-            })),
-          });
-        }
+        if (request.toolSteps && request.toolSteps.length > 0) {
+          for (const step of request.toolSteps) {
+            if (step.rawModelContent) {
+              contents.push(step.rawModelContent as Content);
+            } else if (step.toolCalls.length > 0) {
+              contents.push({
+                role: "model",
+                parts: step.toolCalls.map((tc) => ({
+                  functionCall: {
+                    name: tc.name,
+                    args: tc.args,
+                  },
+                })),
+              });
+            }
 
-        if (request.toolResults && request.toolResults.length > 0) {
-          contents.push({
-            role: "user",
-            parts: request.toolResults.map((tr) => ({
-              functionResponse: {
-                name: tr.name,
-                response: { result: tr.result },
-              },
-            })),
-          });
+            if (step.toolResults.length > 0) {
+              contents.push({
+                role: "user",
+                parts: step.toolResults.map((tr) => ({
+                  functionResponse: {
+                    name: tr.name,
+                    response: { result: tr.result },
+                  },
+                })),
+              });
+            }
+          }
         }
 
         const functionDeclarations: FunctionDeclaration[] = request.tools.map(
@@ -106,7 +149,7 @@ export function createGeminiLlmProvider(options: {
           }),
         );
 
-        const result = await ai.models.generateContent({
+        const result = await generateWithRetry({
           model: options.model,
           contents,
           config: {
@@ -126,6 +169,7 @@ export function createGeminiLlmProvider(options: {
         return {
           text: result.text ?? undefined,
           toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+          rawModelContent: result.candidates?.[0]?.content,
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

@@ -514,6 +514,49 @@ describe("Assistente Pessoal — núcleo conversacional", () => {
     expect(fakeTasks.tasks[0]?.completed).toBe(true);
   });
 
+  it("executa ferramentas em múltiplas etapas (ex: list_tasks seguido de complete_task na mesma mensagem)", async () => {
+    const store = createSqliteStore(":memory:");
+    const fakeChannel = createFakeChannel();
+    const fakeCalendar = createFakeCalendar();
+    const fakeTasks = createFakeTasks([
+      {
+        id: "task-beer",
+        title: "Pegar a cerveja no Pão de Açúcar",
+        dueDate: "2026-11-27",
+        completed: false,
+      },
+    ]);
+    const fakeLlm = createScriptedLlm([
+      { toolCalls: [{ name: "list_tasks", args: {} }] },
+      { toolCalls: [{ name: "complete_task", args: { taskId: "task-beer" } }] },
+      { text: "Tarefa 'Pegar a cerveja no Pão de Açúcar' concluída!" },
+    ]);
+
+    const assistant = createPersonalAssistant({
+      authorizedUserId: AUTHORIZED_USER,
+      timezone: "America/Sao_Paulo",
+      store,
+      channel: fakeChannel.channel,
+      calendar: fakeCalendar.provider,
+      tasks: fakeTasks.provider,
+      llm: fakeLlm.llm,
+      clock,
+    });
+
+    await assistant.handleIncomingMessage({
+      userId: AUTHORIZED_USER,
+      audio: { mimeType: "audio/ogg", data: new Uint8Array([1, 2, 3]) },
+    });
+
+    expect(fakeTasks.tasks[0]?.completed).toBe(true);
+    expect(fakeChannel.sentTexts).toEqual([
+      {
+        userId: AUTHORIZED_USER,
+        text: "Tarefa 'Pegar a cerveja no Pão de Açúcar' concluída!",
+      },
+    ]);
+  });
+
   it("encaminha áudio nativamente ao Gemini e mantém histórico recente entre turnos", async () => {
     const store = createSqliteStore(":memory:");
     const fakeChannel = createFakeChannel();

@@ -8,6 +8,7 @@ import {
   type MessageChannel,
   type ToolDefinition,
   type ToolResult,
+  type ToolStep,
 } from "../../core/ports.js";
 import type { SqliteStore } from "../../core/sqlite.js";
 import {
@@ -232,11 +233,12 @@ export function createPersonalAssistant(
         const systemInstruction = [
           `Você é o Assistente Pessoal do usuário. Fuso horário: ${timezone}. Data/hora atual: ${now.toISOString()}.`,
           contactsHint,
-          `Responda sempre em português de forma clara e objetiva.`,
+          `Responda sempre em português de forma clara e objetiva, em texto puro (sem usar asteriscos Markdown como **).`,
         ]
           .filter(Boolean)
           .join(" ");
 
+        const toolSteps: ToolStep[] = [];
         let response = await llm.generate({
           systemInstruction,
           history,
@@ -245,7 +247,14 @@ export function createPersonalAssistant(
           tools: TOOLS,
         });
 
-        if (response.toolCalls && response.toolCalls.length > 0) {
+        const MAX_TOOL_STEPS = 5;
+        for (
+          let step = 0;
+          step < MAX_TOOL_STEPS &&
+          response.toolCalls &&
+          response.toolCalls.length > 0;
+          step++
+        ) {
           const readResults: ToolResult[] = [];
           let confirmationSent = false;
 
@@ -274,202 +283,209 @@ export function createPersonalAssistant(
               );
               readResults.push({ name: call.name, result: completed });
             } else if (call.name === "create_event") {
-            const title = String(call.args.title);
-            const startIso = String(call.args.startIso);
-            const endIso = call.args.endIso
-              ? String(call.args.endIso)
-              : addHoursPreservingOffset(startIso, 1);
-            const description = call.args.description
-              ? String(call.args.description)
-              : undefined;
+              const title = String(call.args.title);
+              const startIso = String(call.args.startIso);
+              const endIso = call.args.endIso
+                ? String(call.args.endIso)
+                : addHoursPreservingOffset(startIso, 1);
+              const description = call.args.description
+                ? String(call.args.description)
+                : undefined;
 
-            const { emails, unresolved } = resolveAttendees(
-              call.args.attendees,
-            );
+              const { emails, unresolved } = resolveAttendees(
+                call.args.attendees,
+              );
 
-            if (unresolved.length > 0) {
-              const askEmail = `Não encontrei o e-mail para: ${unresolved.join(", ")}. Pode me informar o e-mail para incluir como Convidado?`;
+              if (unresolved.length > 0) {
+                const askEmail = `Não encontrei o e-mail para: ${unresolved.join(", ")}. Pode me informar o e-mail para incluir como Convidado?`;
+                store.addMessage("user", userContent, now);
+                store.addMessage("assistant", askEmail, clock.now());
+                await channel.sendText(authorizedUserId, askEmail);
+                return;
+              }
+
+              const conflicts = await calendar.listEvents(startIso, endIso);
+              const payload: CreateEventInput = {
+                title,
+                startIso,
+                endIso,
+                description,
+                attendees: emails,
+              };
+
+              const confirmationId = crypto.randomUUID();
+              const attendeesLine =
+                emails.length > 0 ? `\n👥 Convidados: ${emails.join(", ")}` : "";
+              const cardText = [
+                `📅 Confirmar criação de Compromisso:`,
+                `• Título: ${title}`,
+                `• Início: ${formatLocalDateTime(startIso, timezone)}`,
+                `• Fim: ${formatLocalDateTime(endIso, timezone)}`,
+                attendeesLine,
+                formatConflictWarning(conflicts),
+              ]
+                .filter(Boolean)
+                .join("\n");
+
+              const messageId = await channel.sendConfirmation(
+                authorizedUserId,
+                cardText,
+                confirmationId,
+              );
+
+              store.savePendingConfirmation({
+                id: confirmationId,
+                actionType: "create_event",
+                payload: payload as unknown as Record<string, unknown>,
+                status: "pending",
+                messageId,
+                createdAt: now.toISOString(),
+                expiresAt: new Date(
+                  now.getTime() + CONFIRMATION_TTL_MS,
+                ).toISOString(),
+              });
+
               store.addMessage("user", userContent, now);
-              store.addMessage("assistant", askEmail, clock.now());
-              await channel.sendText(authorizedUserId, askEmail);
-              return;
-            }
+              store.addMessage(
+                "assistant",
+                `Solicitei Confirmação para criar o Compromisso "${title}".`,
+                clock.now(),
+              );
+              confirmationSent = true;
+            } else if (call.name === "update_event") {
+              const eventId = String(call.args.eventId);
+              const { emails, unresolved } = resolveAttendees(
+                call.args.attendees,
+              );
+              if (unresolved.length > 0) {
+                const askEmail = `Não encontrei o e-mail para: ${unresolved.join(", ")}. Pode me informar o e-mail?`;
+                store.addMessage("user", userContent, now);
+                store.addMessage("assistant", askEmail, clock.now());
+                await channel.sendText(authorizedUserId, askEmail);
+                return;
+              }
 
-            const conflicts = await calendar.listEvents(startIso, endIso);
-            const payload: CreateEventInput = {
-              title,
-              startIso,
-              endIso,
-              description,
-              attendees: emails,
-            };
+              const patch: UpdateEventInput = {};
+              if (call.args.title !== undefined)
+                patch.title = String(call.args.title);
+              if (call.args.startIso !== undefined)
+                patch.startIso = String(call.args.startIso);
+              if (call.args.endIso !== undefined)
+                patch.endIso = String(call.args.endIso);
+              if (call.args.description !== undefined)
+                patch.description = String(call.args.description);
+              if (call.args.attendees !== undefined) patch.attendees = emails;
 
-            const confirmationId = crypto.randomUUID();
-            const attendeesLine =
-              emails.length > 0 ? `\n👥 Convidados: ${emails.join(", ")}` : "";
-            const cardText = [
-              `📅 Confirmar criação de Compromisso:`,
-              `• Título: ${title}`,
-              `• Início: ${formatLocalDateTime(startIso, timezone)}`,
-              `• Fim: ${formatLocalDateTime(endIso, timezone)}`,
-              attendeesLine,
-              formatConflictWarning(conflicts),
-            ]
-              .filter(Boolean)
-              .join("\n");
+              let conflicts: CalendarEvent[] = [];
+              if (patch.startIso) {
+                const checkEnd =
+                  patch.endIso ?? addHoursPreservingOffset(patch.startIso, 1);
+                conflicts = (
+                  await calendar.listEvents(patch.startIso, checkEnd)
+                ).filter((e) => e.id !== eventId);
+              }
 
-            const messageId = await channel.sendConfirmation(
-              authorizedUserId,
-              cardText,
-              confirmationId,
-            );
+              const confirmationId = crypto.randomUUID();
+              const cardText = [
+                `✏️ Confirmar edição de Compromisso (${eventId}):`,
+                patch.title ? `• Título: ${patch.title}` : "",
+                patch.startIso
+                  ? `• Novo início: ${formatLocalDateTime(patch.startIso, timezone)}`
+                  : "",
+                patch.endIso
+                  ? `• Novo fim: ${formatLocalDateTime(patch.endIso, timezone)}`
+                  : "",
+                patch.attendees && patch.attendees.length > 0
+                  ? `• Convidados: ${patch.attendees.join(", ")}`
+                  : "",
+                formatConflictWarning(conflicts),
+              ]
+                .filter(Boolean)
+                .join("\n");
 
-            store.savePendingConfirmation({
-              id: confirmationId,
-              actionType: "create_event",
-              payload: payload as unknown as Record<string, unknown>,
-              status: "pending",
-              messageId,
-              createdAt: now.toISOString(),
-              expiresAt: new Date(
-                now.getTime() + CONFIRMATION_TTL_MS,
-              ).toISOString(),
-            });
+              const messageId = await channel.sendConfirmation(
+                authorizedUserId,
+                cardText,
+                confirmationId,
+              );
 
-            store.addMessage("user", userContent, now);
-            store.addMessage(
-              "assistant",
-              `Solicitei Confirmação para criar o Compromisso "${title}".`,
-              clock.now(),
-            );
-            confirmationSent = true;
-          } else if (call.name === "update_event") {
-            const eventId = String(call.args.eventId);
-            const { emails, unresolved } = resolveAttendees(
-              call.args.attendees,
-            );
-            if (unresolved.length > 0) {
-              const askEmail = `Não encontrei o e-mail para: ${unresolved.join(", ")}. Pode me informar o e-mail?`;
+              store.savePendingConfirmation({
+                id: confirmationId,
+                actionType: "update_event",
+                payload: { eventId, patch },
+                status: "pending",
+                messageId,
+                createdAt: now.toISOString(),
+                expiresAt: new Date(
+                  now.getTime() + CONFIRMATION_TTL_MS,
+                ).toISOString(),
+              });
+
               store.addMessage("user", userContent, now);
-              store.addMessage("assistant", askEmail, clock.now());
-              await channel.sendText(authorizedUserId, askEmail);
-              return;
+              store.addMessage(
+                "assistant",
+                `Solicitei Confirmação para editar o Compromisso ${eventId}.`,
+                clock.now(),
+              );
+              confirmationSent = true;
+            } else if (call.name === "delete_event") {
+              const eventId = String(call.args.eventId);
+              const title = call.args.title ? String(call.args.title) : eventId;
+
+              const confirmationId = crypto.randomUUID();
+              const cardText = `🗑️ Confirmar cancelamento do Compromisso:\n• ${title}`;
+
+              const messageId = await channel.sendConfirmation(
+                authorizedUserId,
+                cardText,
+                confirmationId,
+              );
+
+              store.savePendingConfirmation({
+                id: confirmationId,
+                actionType: "delete_event",
+                payload: { eventId, title },
+                status: "pending",
+                messageId,
+                createdAt: now.toISOString(),
+                expiresAt: new Date(
+                  now.getTime() + CONFIRMATION_TTL_MS,
+                ).toISOString(),
+              });
+
+              store.addMessage("user", userContent, now);
+              store.addMessage(
+                "assistant",
+                `Solicitei Confirmação para cancelar o Compromisso "${title}".`,
+                clock.now(),
+              );
+              confirmationSent = true;
             }
-
-            const patch: UpdateEventInput = {};
-            if (call.args.title !== undefined)
-              patch.title = String(call.args.title);
-            if (call.args.startIso !== undefined)
-              patch.startIso = String(call.args.startIso);
-            if (call.args.endIso !== undefined)
-              patch.endIso = String(call.args.endIso);
-            if (call.args.description !== undefined)
-              patch.description = String(call.args.description);
-            if (call.args.attendees !== undefined) patch.attendees = emails;
-
-            let conflicts: CalendarEvent[] = [];
-            if (patch.startIso) {
-              const checkEnd =
-                patch.endIso ?? addHoursPreservingOffset(patch.startIso, 1);
-              conflicts = (
-                await calendar.listEvents(patch.startIso, checkEnd)
-              ).filter((e) => e.id !== eventId);
-            }
-
-            const confirmationId = crypto.randomUUID();
-            const cardText = [
-              `✏️ Confirmar edição de Compromisso (${eventId}):`,
-              patch.title ? `• Título: ${patch.title}` : "",
-              patch.startIso
-                ? `• Novo início: ${formatLocalDateTime(patch.startIso, timezone)}`
-                : "",
-              patch.endIso
-                ? `• Novo fim: ${formatLocalDateTime(patch.endIso, timezone)}`
-                : "",
-              patch.attendees && patch.attendees.length > 0
-                ? `• Convidados: ${patch.attendees.join(", ")}`
-                : "",
-              formatConflictWarning(conflicts),
-            ]
-              .filter(Boolean)
-              .join("\n");
-
-            const messageId = await channel.sendConfirmation(
-              authorizedUserId,
-              cardText,
-              confirmationId,
-            );
-
-            store.savePendingConfirmation({
-              id: confirmationId,
-              actionType: "update_event",
-              payload: { eventId, patch },
-              status: "pending",
-              messageId,
-              createdAt: now.toISOString(),
-              expiresAt: new Date(
-                now.getTime() + CONFIRMATION_TTL_MS,
-              ).toISOString(),
-            });
-
-            store.addMessage("user", userContent, now);
-            store.addMessage(
-              "assistant",
-              `Solicitei Confirmação para editar o Compromisso ${eventId}.`,
-              clock.now(),
-            );
-            confirmationSent = true;
-          } else if (call.name === "delete_event") {
-            const eventId = String(call.args.eventId);
-            const title = call.args.title ? String(call.args.title) : eventId;
-
-            const confirmationId = crypto.randomUUID();
-            const cardText = `🗑️ Confirmar cancelamento do Compromisso:\n• ${title}`;
-
-            const messageId = await channel.sendConfirmation(
-              authorizedUserId,
-              cardText,
-              confirmationId,
-            );
-
-            store.savePendingConfirmation({
-              id: confirmationId,
-              actionType: "delete_event",
-              payload: { eventId, title },
-              status: "pending",
-              messageId,
-              createdAt: now.toISOString(),
-              expiresAt: new Date(
-                now.getTime() + CONFIRMATION_TTL_MS,
-              ).toISOString(),
-            });
-
-            store.addMessage("user", userContent, now);
-            store.addMessage(
-              "assistant",
-              `Solicitei Confirmação para cancelar o Compromisso "${title}".`,
-              clock.now(),
-            );
-            confirmationSent = true;
           }
-        }
 
-        if (confirmationSent && readResults.length === 0) {
-          return;
-        }
+          if (confirmationSent && readResults.length === 0) {
+            return;
+          }
 
-        if (readResults.length > 0) {
+          if (readResults.length === 0) {
+            break;
+          }
+
+          toolSteps.push({
+            toolCalls: response.toolCalls,
+            rawModelContent: response.rawModelContent,
+            toolResults: readResults,
+          });
+
           response = await llm.generate({
             systemInstruction,
             history,
             userText: msg.text,
             audio: msg.audio,
             tools: TOOLS,
-            previousToolCalls: response.toolCalls,
-            toolResults: readResults,
+            toolSteps,
           });
         }
-      }
 
         const replyText = response.text ?? "Pronto!";
         store.addMessage("user", userContent, now);
@@ -614,9 +630,8 @@ export function createPersonalAssistant(
             tasksSection,
           ].join("\n");
 
-          if (store.recordRoutineRun("morning_summary", todayRange.localDate, now)) {
-            await channel.sendText(authorizedUserId, text);
-          }
+          await channel.sendText(authorizedUserId, text);
+          store.recordRoutineRun("morning_summary", todayRange.localDate, now);
         } catch (error) {
           await channel.sendText(authorizedUserId, formatIntegrationAlert(error));
         }
@@ -658,9 +673,8 @@ export function createPersonalAssistant(
             eventsSection,
           ].join("\n");
 
-          if (store.recordRoutineRun("evening_preview", todayRange.localDate, now)) {
-            await channel.sendText(authorizedUserId, text);
-          }
+          await channel.sendText(authorizedUserId, text);
+          store.recordRoutineRun("evening_preview", todayRange.localDate, now);
         } catch (error) {
           await channel.sendText(authorizedUserId, formatIntegrationAlert(error));
         }
